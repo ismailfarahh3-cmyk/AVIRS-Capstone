@@ -1,0 +1,4 @@
+numpy
+opencv-python>=4.8
+# PySpin is installed separately: use the wheel that comes with
+# the Spinnaker SDK (only needed for the "capture" step).
