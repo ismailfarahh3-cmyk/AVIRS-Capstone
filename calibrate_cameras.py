@@ -134,6 +134,37 @@ BAYER_CODES = {
     "BayerGB": cv2.COLOR_BayerGBRG2BGR,
     "BayerBG": cv2.COLOR_BayerBGGR2BGR,
 }
+# Supported bit depths, in the order they are tried. 12p comes first because it
+# is the format all four cameras were seen streaming in SpinView.
+BAYER_DEPTHS = {"12p": 12, "8": 8, "16": 16}
+PIXEL_FORMATS = [order + depth for depth in BAYER_DEPTHS for order in BAYER_CODES]
+
+
+def bayer_to_bgr(data, width, height, stride, pixel_format):
+    """Convert one raw camera buffer to an 8-bit BGR image.
+
+    The format name gives both the colour order and the bit depth, for example
+    BayerGB12p. Deeper formats keep their 8 most significant bits, which is all
+    the corner detection uses.
+    """
+    order, depth = pixel_format[:7], pixel_format[7:]
+    row_bytes = width * BAYER_DEPTHS[depth] // 8
+    raw = np.frombuffer(data, np.uint8)
+    if stride < row_bytes or raw.size < stride * height:
+        raise RuntimeError(f"{pixel_format} image of {width}x{height} has an unexpected size: "
+                           f"{raw.size} bytes, {stride} per row")
+    rows = raw[:stride * height].reshape(height, stride)[:, :row_bytes]
+    if depth == "12p":
+        # Two pixels in three bytes, low bits first: the middle byte holds the
+        # top of the first pixel (low half) and the bottom of the second.
+        pixels = np.empty((height, width), np.uint8)
+        pixels[:, 0::2] = (rows[:, 1::3] << 4) | (rows[:, 0::3] >> 4)
+        pixels[:, 1::2] = rows[:, 2::3]
+    elif depth == "16":
+        pixels = rows[:, 1::2].copy()  # little endian, data in the top bits
+    else:
+        pixels = rows.copy()
+    return cv2.cvtColor(pixels, BAYER_CODES[order])
 
 
 class SpinCamera:
@@ -155,7 +186,7 @@ class SpinCamera:
         node = self.ps.CEnumerationPtr(self.nodes.GetNode(name))
         if not self.ps.IsWritable(node):
             raise RuntimeError(f"camera setting {name} is not writable")
-        entry = node.GetEntryByName(value)
+        entry = self.ps.CEnumEntryPtr(node.GetEntryByName(value))
         if not self.ps.IsReadable(entry):
             raise RuntimeError(f"camera setting {name} has no option {value}")
         node.SetIntValue(entry.GetValue())
@@ -169,6 +200,21 @@ class SpinCamera:
             raise RuntimeError(f"{name}={value} is outside {low:.1f} to {high:.1f}")
         node.SetValue(value)
 
+    def _choose_pixel_format(self):
+        """Keep the camera's current format if supported, else pick one it offers."""
+        node = self.ps.CEnumerationPtr(self.nodes.GetNode("PixelFormat"))
+        if not self.ps.IsReadable(node):
+            raise RuntimeError("camera setting PixelFormat is not readable")
+        current = node.GetCurrentEntry().GetSymbolic()
+        if current in PIXEL_FORMATS:
+            return current
+        for name in PIXEL_FORMATS:
+            if self.ps.IsReadable(self.ps.CEnumEntryPtr(node.GetEntryByName(name))):
+                return name
+        raise RuntimeError(
+            f"no usable pixel format. The camera is set to {current} and offers none of "
+            f"{', '.join(PIXEL_FORMATS)}. Check the PixelFormat list in SpinView.")
+
     def _full_frame(self):
         # The calibration is only valid for the image region it was made with.
         for name in ("OffsetX", "OffsetY", "Width", "Height"):
@@ -179,12 +225,8 @@ class SpinCamera:
     def _configure(self, exposure_us, gain_db):
         self._set_enum("TriggerMode", "Off")
         self._full_frame()
-        self._set_enum("PixelFormat", "BayerRG8")
-        color_filter = self.ps.CEnumerationPtr(self.nodes.GetNode("PixelColorFilter"))
-        name = "BayerRG"
-        if self.ps.IsReadable(color_filter):
-            name = color_filter.GetCurrentEntry().GetSymbolic()
-        self.bayer = BAYER_CODES.get(name, BAYER_CODES["BayerRG"])
+        self.pixel_format = self._choose_pixel_format()
+        self._set_enum("PixelFormat", self.pixel_format)
 
         if exposure_us is None:
             self._set_enum("ExposureAuto", "Continuous")
@@ -220,7 +262,9 @@ class SpinCamera:
         try:
             if image.IsIncomplete():
                 return None
-            return cv2.cvtColor(image.GetNDArray(), self.bayer)
+            # GetNDArray() refuses packed formats such as BayerGB12p.
+            return bayer_to_bgr(image.GetData(), image.GetWidth(), image.GetHeight(),
+                                image.GetStride(), self.pixel_format)
         finally:
             image.Release()
 
@@ -281,9 +325,19 @@ def run_capture(args):
             sys.exit(f"Found {found.GetSize()} camera(s), expected {args.cameras}. Check the USB "
                      "cables and close SpinView, or pass --cameras N.")
         for i in range(found.GetSize()):
-            cameras.append(SpinCamera(PySpin, found.GetByIndex(i), args.exposure_us, args.gain_db))
+            problem = None
+            try:
+                cameras.append(SpinCamera(PySpin, found.GetByIndex(i), args.exposure_us,
+                                          args.gain_db))
+            except (RuntimeError, PySpin.SpinnakerException) as error:
+                problem = str(error)
+            if problem:
+                # Exit only after the exception is gone: its traceback refers to the
+                # camera, and the clean-up below would fail and hide the message.
+                serial = found.GetByIndex(i).TLDevice.DeviceSerialNumber.GetValue()
+                sys.exit(f"Camera {serial}: {problem}")
         cameras.sort(key=lambda c: c.serial)
-        print("Cameras:", ", ".join(c.serial for c in cameras))
+        print("Cameras:", ", ".join(f"{c.serial} ({c.pixel_format})" for c in cameras))
         capture_loop(cameras, args)
     finally:
         # Spinnaker insists that every camera reference is gone before release.
