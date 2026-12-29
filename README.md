@@ -42,4 +42,13 @@ Taking images also requires the Spinnaker SDK and a PySpin wheel that matches bo
 .venv\Scripts\python calibrate_cameras.py calibrate   # writes calibration.json
 ```
 
+Capture keeps the pixel format each camera is set to when it is 8-bit, 12-bit packed (`12p`) or 16-bit Bayer, such as `BayerGB12p`. Otherwise it picks one of those that the camera offers. Images are saved as 8-bit PNG.
+
 Add `--help` after either command to see its options.
+
+The tests need no cameras. They use a stand-in for PySpin and drawn checkerboards:
+
+```powershell
+.venv\Scripts\python -m pip install pytest
+.venv\Scripts\python -m pytest
+```
