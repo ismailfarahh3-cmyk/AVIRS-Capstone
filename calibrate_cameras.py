@@ -1,10 +1,12 @@
 """Calibrate a rig of FLIR Grasshopper3 (GS3-U3-41C6C-C) cameras with a checkerboard.
 
-Two steps:
+Two steps, plus an optional check:
 
   1. python calibrate_cameras.py capture
      Live preview of every connected camera. Move the board around and press
-     SPACE to save one image per camera. Needs the Spinnaker SDK and PySpin.
+     SPACE to take one image per camera. Each one is checked at once and saved
+     only if it is good; the script also says which views are still missing.
+     Needs the Spinnaker SDK and PySpin.
 
   2. python calibrate_cameras.py calibrate
      Works from the saved images only (no cameras or PySpin needed). Writes
@@ -14,6 +16,9 @@ Two steps:
                            X_cam = R @ X_ref + T_mm
      Poses are only available for cameras that saw the board at the same
      moment as another camera in the rig.
+
+  python calibrate_cameras.py check
+     Runs the capture checks on images that are already saved. Changes nothing.
 
 Images are stored as <images>/<serial>/set_0001.png. Files with the same name
 in different camera folders must have been taken at the same moment.
@@ -281,8 +286,9 @@ def next_set_number(root):
     return max(numbers, default=0) + 1
 
 
-def draw_tile(serial, image, corners, history, count, size=640):
+def draw_tile(serial, image, corners, history, blur=None, max_blur=0, size=640):
     """Preview tile: past corners in orange, the current board in green."""
+    count = len(history)
     scale = size / image.shape[1]
     tile = cv2.resize(image, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
     for past in history:
@@ -295,7 +301,21 @@ def draw_tile(serial, image, corners, history, count, size=640):
     cv2.rectangle(tile, (0, 0), (tile.shape[1] - 1, tile.shape[0] - 1), colour, 3)
     cv2.putText(tile, f"{serial}  saved: {count}", (12, 30),
                 cv2.FONT_HERSHEY_SIMPLEX, 0.8, colour, 2)
+    if blur is not None:
+        cv2.putText(tile, f"blur {blur:.1f} (max {max_blur:g})", (12, 60),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.8,
+                    (0, 255, 0) if blur <= max_blur else (0, 0, 255), 2)
     return tile
+
+
+def add_banner(view, lines, colour):
+    """Result of the last photo, in a bar under the preview."""
+    bar = np.zeros((14 + 26 * len(lines), view.shape[1], 3), np.uint8)
+    for i, line in enumerate(lines):
+        width = cv2.getTextSize(line, cv2.FONT_HERSHEY_SIMPLEX, 0.6, 2)[0][0]
+        cv2.putText(bar, line, (10, 26 + 26 * i), cv2.FONT_HERSHEY_SIMPLEX,
+                    0.6 * min(1.0, (view.shape[1] - 20) / width), colour, 2)
+    return np.vstack([view, bar])
 
 
 def tile_grid(tiles):
@@ -353,12 +373,51 @@ def run_capture(args):
         cv2.destroyAllWindows()
 
 
+def load_previous(cameras, args):
+    """Good photos already on disk, so that a set can be continued."""
+    folders = [args.images / c.serial for c in cameras]
+    folders = [f for f in folders if any(f.glob("*.png"))]
+    if not folders:
+        return args.pattern, {}
+    print(f"Continuing the photos already in {args.images}. If the board, focus or aperture "
+          "changed since, press Q, rename that folder and start again.")
+    pattern = args.pattern or choose_pattern(folders)
+    sets = {}
+    for folder in folders:
+        views, size = detect_folder(folder, pattern)
+        sets[folder.name] = PhotoSet(pattern, size, args.square_mm)
+        for name, corners in views.items():
+            sets[folder.name].add(name, corners)
+        sets[folder.name].report(folder.name)
+    return pattern, sets
+
+
+def judge_set(cameras, grays, boards, sets, pattern, max_blur):
+    """Return why this set of photos should not be saved, or None if it is good."""
+    if all(b is None for b in boards):
+        return "whole board not clearly visible"
+    repeats = []
+    for camera, gray, corners in zip(cameras, grays, boards):
+        if corners is None:
+            continue
+        _, problem = photo_problem(gray, corners, pattern, max_blur)
+        if problem:
+            return f"{camera.serial} {problem}" if len(cameras) > 1 else problem
+        photos = sets.get(camera.serial)
+        repeats.append(photos.similar_to(corners) if photos else None)
+    if all(repeats):
+        return f"almost the same view as {repeats[0]}. Move or tilt the board"
+    return None
+
+
 def capture_loop(cameras, args):
     number = next_set_number(args.images)
-    history = {c.serial: [] for c in cameras}
-    pattern = args.pattern
-    window = "Calibration capture - SPACE: save, Q: quit"
-    print("SPACE saves a set, Q quits. Green border = board seen by that camera.")
+    pattern, sets = load_previous(cameras, args)
+    saved = []  # sets saved in this run, for undo
+    window = "Calibration capture - SPACE: take photo, U: undo last, Q: quit"
+    banner, colour = ["SPACE: take photo   U: undo last   Q: quit"], (255, 255, 255)
+    print("SPACE takes a photo and saves it only if it is good, U deletes the last saved "
+          "photo, Q quits. Green border = board seen by that camera.")
 
     with ThreadPoolExecutor(len(cameras)) as pool:
         while True:
@@ -371,41 +430,283 @@ def capture_loop(cameras, args):
 
             grays = [None if f is None else cv2.cvtColor(f, cv2.COLOR_BGR2GRAY) for f in frames]
             for candidate in [pattern] if pattern else AUTO_PATTERNS:
-                boards = list(pool.map(
+                rough = list(pool.map(
                     lambda g: None if g is None else find_corners_fast(g, candidate), grays))
-                if any(b is not None for b in boards):
+                if any(b is not None for b in rough):
                     break
 
-            tiles = [draw_tile(c.serial, np.zeros((2048, 2048, 3), np.uint8) if f is None else f,
-                               b, history[c.serial], len(history[c.serial]))
-                     for c, f, b in zip(cameras, frames, boards)]
+            tiles = []
+            for camera, frame, gray, board in zip(cameras, frames, grays, rough):
+                photos = sets.get(camera.serial)
+                blur = None if board is None else edge_blur(gray, board, candidate)[0]
+                tiles.append(draw_tile(
+                    camera.serial, np.zeros((2048, 2048, 3), np.uint8) if frame is None else frame,
+                    board, list(photos.views.values()) if photos else [], blur, args.max_blur))
             view = tile_grid(tiles)
             shrink = min(1.0, args.window_height / view.shape[0])
-            cv2.imshow(window, cv2.resize(view, None, fx=shrink, fy=shrink,
-                                          interpolation=cv2.INTER_AREA))
+            view = cv2.resize(view, None, fx=shrink, fy=shrink, interpolation=cv2.INTER_AREA)
+            cv2.imshow(window, add_banner(view, banner, colour))
 
             key = cv2.waitKey(1) & 0xFF
             if key in (ord("q"), 27):
                 return
+            if key == ord("u"):
+                if not saved:
+                    banner, colour = ["Nothing to undo"], (255, 255, 255)
+                    continue
+                name = saved.pop()
+                for camera in cameras:
+                    (args.images / camera.serial / f"{name}.png").unlink(missing_ok=True)
+                    if camera.serial in sets:
+                        sets[camera.serial].remove(name)
+                if not any(s.views for s in sets.values()):
+                    pattern, sets = args.pattern, {}
+                banner, colour = [f"Removed {name}"], (255, 255, 255)
+                print(banner[0])
+                continue
             if key != ord(" "):
                 continue
+
             if any(f is None for f in frames):
-                print("Not saved: a camera lost its frame, try again.")
+                problem = "a camera lost its frame, try again"
+            else:
+                # Only cameras that see the board get the slower, accurate search.
+                found, boards = lock_pattern(
+                    [g if b is not None else None for g, b in zip(grays, rough)], pattern)
+                problem = judge_set(cameras, grays, boards, sets, found, args.max_blur)
+            if problem:
+                banner, colour = ["BAD, not saved: " + problem], (0, 0, 255)
+                print(banner[0])
                 continue
-            if all(b is None for b in boards):
-                print("Not saved: no camera sees the whole board.")
-                continue
-            for camera, frame, board in zip(cameras, frames, boards):
+
+            if pattern is None:
+                pattern = found
+                print(f"Board has {pattern[0]}x{pattern[1]} inner corners")
+            name = f"set_{number:04d}"
+            for camera, frame, gray, board in zip(cameras, frames, grays, boards):
                 folder = args.images / camera.serial
                 folder.mkdir(parents=True, exist_ok=True)
-                path = folder / f"set_{number:04d}.png"
+                path = folder / f"{name}.png"
                 if not cv2.imwrite(str(path), frame):
                     raise RuntimeError(f"could not write {path}")
                 if board is not None:
-                    history[camera.serial].append(board)
-            seen = [c.serial for c, b in zip(cameras, boards) if b is not None]
-            print(f"Saved set {number}; board seen by {', '.join(seen)}")
+                    if camera.serial not in sets:
+                        sets[camera.serial] = PhotoSet(pattern, gray.shape[::-1], args.square_mm)
+                    sets[camera.serial].add(name, board)
+            saved.append(name)
             number += 1
+            seen = [c.serial for c, b in zip(cameras, boards) if b is not None]
+            print(f"GOOD, saved {name}; board seen by {', '.join(seen)}")
+            banner, colour = [f"GOOD, saved {name}"], (0, 255, 0)
+            reports = [sets[serial].report(serial) for serial in seen]
+            if len(cameras) == 1:
+                lines, done = reports[0]
+                banner += lines
+                if not done and any(line.startswith("WARNING") for line in lines):
+                    colour = (0, 200, 255)
+
+
+# ------------------------------------------------------------ photo checks
+
+MAX_ERROR_PX = 0.5      # a calibration error above this is not good enough
+MIN_CONTRAST = 40       # grey levels between the black and white squares
+MAX_CLIPPED = 0.05      # share of the board's edges next to pure white
+MIN_PHOTOS = 15
+MIN_COVERAGE = 0.6
+TILT_DEG = 20           # a photo counts as tilted from here
+TILTS_PER_SIDE = 2
+ZONE_EDGES = (0.2, 0.8)  # the outer fifth of the image counts as edge
+ZONES = {(0, 0): "top left", (1, 0): "top", (2, 0): "top right",
+         (0, 1): "left", (2, 1): "right",
+         (0, 2): "bottom left", (1, 2): "bottom", (2, 2): "bottom right"}
+
+
+def edge_blur(gray, corners, pattern):
+    """Return (blur in pixels, squares brightness table).
+
+    Blur is how many pixels a black square takes to turn white, so unlike most
+    sharpness scores it hardly depends on the lighting, gain or board distance.
+    """
+    corners = corners.astype(np.float32)
+    # Movement blurs only the edges it crosses, so look at both directions.
+    results = [cv2.estimateChessboardSharpness(gray, pattern, corners, 0.8, vertical)
+               for vertical in (False, True)]
+    return max(r[0][0] for r in results), np.vstack([r[1] for r in results])
+
+
+def photo_problem(gray, corners, pattern, max_blur):
+    """Return (blur, why this photo is bad or None)."""
+    blur, table = edge_blur(gray, corners, pattern)
+    dark, light = table[:, 3], table[:, 4]
+    if (light >= 250).mean() > MAX_CLIPPED:
+        return blur, "glare or too bright. Turn the board or lower the exposure"
+    if np.median(light - dark) < MIN_CONTRAST:
+        return blur, "too dark. Add light or raise the exposure or gain"
+    if not blur <= max_blur:
+        return blur, (f"blurry ({blur:.1f} px, limit {max_blur:g}). "
+                      "Rest the board on something, or refocus")
+    return blur, None
+
+
+def board_normal(corners, pattern, size):
+    """Direction the board faces, using a typical focal length."""
+    focal = 1.1 * size[0]
+    K = np.array([[focal, 0, size[0] / 2], [0, focal, size[1] / 2], [0, 0, 1]])
+    _, rvec, _ = cv2.solvePnP(board_points(pattern, 1.0), corners, K, None)
+    normal = cv2.Rodrigues(rvec)[0][:, 2]
+    return normal if normal[2] > 0 else -normal
+
+
+def tilt_side(normal):
+    """Side of the board that is clearly closer to the camera, or None."""
+    if np.degrees(np.arccos(min(1.0, normal[2]))) < TILT_DEG:
+        return None
+    if abs(normal[0]) > abs(normal[1]):
+        return "right" if normal[0] > 0 else "left"
+    return "bottom" if normal[1] > 0 else "top"
+
+
+def board_bend(views, size, pattern, square_mm):
+    """Return (bend in mm, calibration error once the bend is allowed for)."""
+    board = board_points(pattern, square_mm)
+    result = cv2.calibrateCameraROExtended(
+        [board] * len(views), list(views.values()), size, pattern[0] - 1, None, None,
+        flags=cv2.CALIB_FIX_K3)
+    points = result[5].reshape(-1, 3)
+    plane = np.column_stack([points[:, :2], np.ones(len(points))])
+    height = points[:, 2] - plane @ np.linalg.lstsq(plane, points[:, 2], rcond=None)[0]
+    return float(np.ptp(height)), float(result[0])
+
+
+class PhotoSet:
+    """The good photos of one camera so far, and what the set still needs."""
+
+    def __init__(self, pattern, size, square_mm):
+        self.pattern, self.size, self.square_mm = pattern, size, square_mm
+        self.views, self.normals = {}, {}
+
+    def add(self, name, corners):
+        self.views[name] = corners
+        self.normals[name] = board_normal(corners, self.pattern, self.size)
+
+    def remove(self, name):
+        self.views.pop(name, None)
+        self.normals.pop(name, None)
+
+    def similar_to(self, corners):
+        """Name of a photo with the board in nearly the same pose, or None."""
+        normal = board_normal(corners, self.pattern, self.size)
+        for name, view in self.views.items():
+            moved = np.linalg.norm(view - corners, axis=2).mean()
+            turned = np.degrees(np.arccos(np.clip(normal @ self.normals[name], -1, 1)))
+            if moved < 0.04 * self.size[0] and turned < 10:
+                return name
+        return None
+
+    def missing(self):
+        """Short instructions for the photos that are still needed."""
+        needs = []
+        points = np.concatenate([v.reshape(-1, 2) for v in self.views.values()]
+                                or [np.empty((0, 2))]) / self.size
+        cells = np.digitize(points, ZONE_EDGES)
+        empty = [name for cell, name in ZONES.items()
+                 if np.count_nonzero((cells == cell).all(axis=1)) < 3]
+        if empty:
+            needs.append("board near the edge of the picture: " + ", ".join(empty))
+        sides = [tilt_side(n) for n in self.normals.values()]
+        flat = [f"{side} x{TILTS_PER_SIDE - sides.count(side)}"
+                for side in ("left", "right", "top", "bottom")
+                if sides.count(side) < TILTS_PER_SIDE]
+        if flat:
+            needs.append("board tilted 30-45 deg with this side closer: " + ", ".join(flat))
+        if not needs and coverage(self.views, self.size) < MIN_COVERAGE:
+            needs.append("board in parts of the picture without orange dots")
+        if len(self.views) < MIN_PHOTOS:
+            needs.append(f"{MIN_PHOTOS - len(self.views)} more photos")
+        return needs
+
+    def trial(self, min_views=8):
+        """Calibrate with the photos so far.
+
+        Return (error or None, problems, names of photos left out).
+        """
+        if len(self.views) < min_views:
+            return None, [], []
+        board = board_points(self.pattern, self.square_mm)
+        cam = calibrate_intrinsics(self.views, self.size, board, min_views, False)
+        error, dropped, problems = cam["rms"], cam["dropped"], []
+        if len(dropped) > 0.1 * len(self.views):
+            # One odd photo is just a bad photo. When several do not fit, the cause
+            # is shared (usually a bent board, which only shows in tilted views), so
+            # leaving them out would hide it.
+            error = cv2.calibrateCamera([board] * len(self.views), list(self.views.values()),
+                                        self.size, None, None, flags=cv2.CALIB_FIX_K3)[0]
+            dropped = []
+        if error > MAX_ERROR_PX:
+            advice = "Look for soft focus, movement or a loose board."
+            bend, fitted = board_bend(self.views, self.size, self.pattern, self.square_mm)
+            if bend > 0.015 * self.square_mm and fitted < 0.8 * error:
+                advice = (f"The board looks bent by about {bend:.1f} mm. "
+                          "Flatten it and start a new set.")
+            problems.append(f"error is above {MAX_ERROR_PX} px. {advice}")
+        if cam["std"][0] > 0.005 * cam["K"][0, 0]:
+            problems.append("focal length is still uncertain, add tilted photos")
+        return error, problems, dropped
+
+    def report(self, serial):
+        """Print the state of the set. Return it as (lines, whether it is complete)."""
+        error, problems, dropped = self.trial()
+        needs = self.missing()
+        lines = ["calibration error so far: "
+                 + ("known from 8 photos on" if error is None else f"{error:.2f} px")]
+        lines += [f"WARNING: {problem}" for problem in problems]
+        if dropped:
+            lines.append(f"left out, does not fit the other photos: {', '.join(dropped)}")
+        lines += [f"still needed: {need}" for need in needs]
+        done = error is not None and not problems and not needs
+        if done:
+            lines.append("SET COMPLETE. Next, run the calibrate step.")
+        print(f"  {serial}: {len(self.views)} good photos")
+        for line in lines:
+            print(f"    {line}")
+        return lines, done
+
+
+def lock_pattern(grays, pattern):
+    """Return (pattern, corners per image), trying both boards if not known yet."""
+    for candidate in [pattern] if pattern else AUTO_PATTERNS:
+        boards = [None if g is None else find_corners(g, candidate) for g in grays]
+        if any(b is not None for b in boards):
+            return candidate, boards
+    return pattern, [None] * len(grays)
+
+
+def run_check(args):
+    folders = sorted(f for f in args.images.glob("*") if f.is_dir() and any(f.glob("*.png")))
+    if not folders:
+        sys.exit(f"No images found in {args.images}/<serial>/*.png")
+    pattern = args.pattern or choose_pattern(folders)
+    for folder in folders:
+        print(f"\n{folder.name}")
+        photos = None
+        for path in sorted(folder.glob("*.png")):
+            gray = load_gray(path)
+            photos = photos or PhotoSet(pattern, gray.shape[::-1], args.square_mm)
+            if gray.shape[::-1] != photos.size:
+                sys.exit(f"{folder} mixes image sizes")
+            corners = find_corners(gray, pattern)
+            if corners is None:
+                print(f"  BAD   {path.stem}: whole board not found")
+                continue
+            blur, problem = photo_problem(gray, corners, pattern, args.max_blur)
+            twin = photos.similar_to(corners)
+            if not problem and twin:
+                problem = f"almost the same view as {twin}"
+            if not problem:
+                photos.add(path.stem, corners)
+            print(f"  {'BAD ' if problem else 'GOOD'}  {path.stem}: blur {blur:.1f} px"
+                  + (f", {problem}" if problem else ""))
+        photos.report(folder.name)
 
 
 # ---------------------------------------------------------------- calibrate
@@ -638,14 +939,21 @@ def main():
     common.add_argument("--pattern", type=parse_pattern, default=None, metavar="COLSxROWS",
                         help="INNER corners, e.g. 10x7 (default: auto, tries 10x7 then 9x6)")
 
-    capture = commands.add_parser("capture", parents=[common], help="take images")
+    common.add_argument("--square-mm", type=float, default=50.0, help="default 50")
+
+    checks = argparse.ArgumentParser(add_help=False)
+    checks.add_argument("--max-blur", type=float, default=4.0, metavar="PX",
+                        help="reject photos blurrier than this (default 4)")
+
+    capture = commands.add_parser("capture", parents=[common, checks], help="take images")
     capture.add_argument("--cameras", type=int, default=4, help="cameras expected (default 4)")
     capture.add_argument("--exposure-us", type=float, help="fixed exposure (default: auto)")
     capture.add_argument("--gain-db", type=float, help="fixed gain (default: auto)")
     capture.add_argument("--window-height", type=int, default=900, help="preview height in pixels")
 
+    commands.add_parser("check", parents=[common, checks], help="check saved images")
+
     calibrate = commands.add_parser("calibrate", parents=[common], help="compute calibration")
-    calibrate.add_argument("--square-mm", type=float, default=50.0, help="default 50")
     calibrate.add_argument("--output", type=Path, default=Path("calibration.json"))
     calibrate.add_argument("--reference", help="serial of the origin camera (default: first)")
     calibrate.add_argument("--min-views", type=int, default=10, help="images needed per camera")
@@ -655,7 +963,7 @@ def main():
 
     args = parser.parse_args()
     cv2.ocl.setUseOpenCL(False)  # not reliable when detecting from several threads
-    run_capture(args) if args.command == "capture" else run_calibrate(args)
+    {"capture": run_capture, "check": run_check, "calibrate": run_calibrate}[args.command](args)
 
 
 if __name__ == "__main__":
