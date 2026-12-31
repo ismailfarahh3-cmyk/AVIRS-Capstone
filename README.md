@@ -38,9 +38,14 @@ py -3.12 -m venv .venv
 Taking images also requires the Spinnaker SDK and a PySpin wheel that matches both the SDK and your Python version. Calibrating from saved images does not.
 
 ```powershell
-.venv\Scripts\python calibrate_cameras.py capture     # SPACE saves a set of images, Q quits
+.venv\Scripts\python calibrate_cameras.py capture     # SPACE takes a photo, U undoes it, Q quits
+.venv\Scripts\python calibrate_cameras.py check       # optional: checks photos already saved
 .venv\Scripts\python calibrate_cameras.py calibrate   # writes calibration.json
 ```
+
+Capture checks every photo as it is taken. It saves the photo only if the whole board is visible, sharp and well lit, and the view differs from the ones already saved. After each photo it lists the views still needed. From the 8th photo it also shows the calibration error so far and warns if the board looks bent. The set is ready when it prints `SET COMPLETE`.
+
+If good photos are rejected as blurry, compare the live blur number with a photo you trust and set the limit with `--max-blur` (default 4 px). Start a new set, by renaming `calibration_images`, whenever the board, focus or aperture changes.
 
 Capture keeps the pixel format each camera is set to when it is 8-bit, 12-bit packed (`12p`) or 16-bit Bayer, such as `BayerGB12p`. Otherwise it picks one of those that the camera offers. Images are saved as 8-bit PNG.
 

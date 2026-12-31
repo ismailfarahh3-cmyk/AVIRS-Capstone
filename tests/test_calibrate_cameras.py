@@ -234,7 +234,7 @@ def draw_board(rvec, tvec):
 
 def test_simulated_capture_then_calibrate(tmp_path, monkeypatch):
     """Drawn boards sent as BayerGB12p, saved by capture, then calibrated."""
-    rng = np.random.default_rng(1)
+    rng = np.random.default_rng(3)  # no two views alike, or capture rejects one
     left, right = [], []
     for _ in range(14):
         rvec = rng.uniform(-0.45, 0.45, 3)
@@ -266,3 +266,133 @@ def test_simulated_capture_then_calibrate(tmp_path, monkeypatch):
         assert cam["rms_px"] < 0.3
         np.testing.assert_allclose(cam["K"], K, atol=12)
     np.testing.assert_allclose(result["cameras"]["222"]["T_mm"], OFFSET, atol=3)
+
+
+# ------------------------------------------------------------- photo checks
+
+PATTERN = (10, 7)
+CENTRE = np.array([0.0, 0, 1000])
+
+
+def board_photo(rvec=(0, 0, 0), centre=CENTRE):
+    rvec = np.array(rvec, float)
+    return draw_board(rvec, centre - cv2.Rodrigues(rvec)[0] @ np.array([225.0, 150, 0]))
+
+
+def problem_with(photo, max_blur=4.0):
+    gray = cv2.cvtColor(photo, cv2.COLOR_BGR2GRAY)
+    corners = cc.find_corners(gray, PATTERN)
+    assert corners is not None
+    return cc.photo_problem(gray, corners, PATTERN, max_blur)[1]
+
+
+def moving(photo, vertical):
+    kernel = np.ones((9, 1) if vertical else (1, 9), np.float32) / 9
+    return cv2.filter2D(photo, -1, kernel)
+
+
+def test_photo_verdicts():
+    photo = board_photo((0.2, 0.3, 0.1))
+    assert problem_with(photo) is None
+    assert "blurry" in problem_with(cv2.GaussianBlur(photo, (0, 0), 2.5))
+    assert "blurry" in problem_with(moving(photo, vertical=False))
+    assert "blurry" in problem_with(moving(photo, vertical=True))
+    assert "too dark" in problem_with((photo * 0.1).astype(np.uint8))
+    assert "too bright" in problem_with(cv2.convertScaleAbs(photo, alpha=1.3))
+    glare = photo.copy()
+    cv2.circle(glare, (560, 500), 90, (255, 255, 255), -1)
+    gray = cv2.cvtColor(glare, cv2.COLOR_BGR2GRAY)
+    # Glare that hides corners stops detection; either way it is not accepted.
+    assert cc.find_corners(gray, PATTERN) is None or problem_with(glare)
+
+
+def test_blur_ignores_brightness_and_noise():
+    photo = cv2.GaussianBlur(board_photo(), (0, 0), 1.0)
+    gray = cv2.cvtColor(photo, cv2.COLOR_BGR2GRAY)
+    corners = cc.find_corners(gray, PATTERN)
+    noise = np.random.default_rng(0).normal(0, 4, gray.shape)
+    dim = np.clip(gray * 0.5 + noise, 0, 255).astype(np.uint8)
+    assert cc.edge_blur(dim, corners, PATTERN)[0] == pytest.approx(
+        cc.edge_blur(gray, corners, PATTERN)[0], rel=0.25)
+
+
+@pytest.mark.parametrize("rvec, side", [
+    # Turning about the vertical (y) axis moves the right side, x > 0, by -sin.
+    ((0, 0.5, 0), "right"), ((0, -0.5, 0), "left"),
+    ((0.5, 0, 0), "top"), ((-0.5, 0, 0), "bottom"), ((0.1, 0.1, 0.3), None)])
+def test_tilt_side(rvec, side):
+    gray = cv2.cvtColor(board_photo(rvec), cv2.COLOR_BGR2GRAY)
+    corners = cc.find_corners(gray, PATTERN)
+    assert cc.tilt_side(cc.board_normal(corners, PATTERN, (SIZE, SIZE))) == side
+
+
+def guided_poses():
+    """Views that a person following the on-screen instructions would take."""
+    poses = [((0.05, 0.05, 0), (x, y, 1100)) for x in (-235, 0, 235) for y in (-320, 0, 320)]
+    for a in (0.45, 0.65):
+        poses += [((a, 0, 0.1), (0, 0, 900)), ((-a, 0, 0.1), (0, 0, 900)),
+                  ((0, a, -0.1), (0, 0, 900)), ((0, -a, -0.1), (0, 0, 900))]
+    return poses
+
+
+def project(rvec, centre, bend_mm=0.0):
+    """Corners of a board that is bowed by bend_mm across its long side."""
+    board = cc.board_points(PATTERN, 50.0).astype(float)
+    board[:, 2] = bend_mm * (1 - ((board[:, 0] - 225) / 225) ** 2)
+    rvec = np.array(rvec, float)
+    tvec = np.array(centre, float) - cv2.Rodrigues(rvec)[0] @ np.array([225.0, 150, 0])
+    points = cv2.projectPoints(board, rvec, tvec, K, None)[0]
+    return points.astype(np.float32)
+
+
+@pytest.mark.parametrize("bend_mm, complete", [(0.0, True), (5.0, False)])
+def test_set_report(bend_mm, complete, capsys):
+    rng = np.random.default_rng(2)
+    photos = cc.PhotoSet(PATTERN, (SIZE, SIZE), 50.0)
+    for i, (rvec, centre) in enumerate(guided_poses()):
+        corners = project(rvec, centre, bend_mm)
+        photos.add(str(i), (corners + rng.normal(0, 0.1, corners.shape)).astype(np.float32))
+    lines, done = photos.report("1")
+    text = "\n".join(lines)
+    assert done == complete, text
+    assert ("looks bent" in text) == (not complete), text
+
+
+def test_missing_views_are_named():
+    photos = cc.PhotoSet(PATTERN, (SIZE, SIZE), 50.0)
+    photos.add("a", project((0, 0, 0), (-235, -320, 1100)))
+    text = " | ".join(photos.missing())
+    assert "bottom right" in text and "top left" not in text
+    assert "left x2, right x2, top x2, bottom x2" in text and "14 more photos" in text
+    assert photos.similar_to(project((0, 0, 0), (-230, -315, 1100))) == "a"
+    assert photos.similar_to(project((0, 0.5, 0), (-235, -320, 1100))) is None
+
+
+def test_capture_saves_only_good_photos(tmp_path, monkeypatch, capsys):
+    good, other = board_photo(), board_photo((0.4, 0, 0))
+    shots = [(np.zeros_like(good), " "), (cv2.GaussianBlur(good, (0, 0), 3), " "),
+             (good, " "), (good, " "), (other, " "), (other, "u"), (good, "q")]
+    monkeypatch.setitem(sys.modules, "PySpin",
+                        FakeSpin([Camera("111", "BayerGB12p", ["BayerGB12p"],
+                                         [frame for frame, _ in shots])]))
+    keys = iter(ord(key) for _, key in shots)
+    monkeypatch.setattr(cv2, "waitKey", lambda _: next(keys))
+    monkeypatch.setattr(cv2, "imshow", lambda *_: None)
+    monkeypatch.setattr(cv2, "destroyAllWindows", lambda: None)
+    images = tmp_path / "images"
+    monkeypatch.setattr(sys, "argv", ["x", "capture", "--cameras", "1", "--pattern", "10x7",
+                                      "--images", str(images)])
+    cc.main()
+    printed = capsys.readouterr().out
+    assert [line.split(":")[1].split()[0] for line in printed.splitlines()
+            if line.startswith("BAD")] == ["whole", "blurry", "almost"]
+    assert "GOOD, saved set_0002" in printed and "Removed set_0002" in printed
+    assert [p.name for p in images.glob("*/*.png")] == ["set_0001.png"]
+
+    # The saved folder can be checked again without cameras, and is not changed.
+    cv2.imwrite(str(images / "111" / "set_0009.png"), cv2.GaussianBlur(other, (0, 0), 3))
+    monkeypatch.setattr(sys, "argv", ["x", "check", "--pattern", "10x7", "--images", str(images)])
+    cc.main()
+    printed = capsys.readouterr().out
+    assert "GOOD  set_0001" in printed and "BAD   set_0009" in printed
+    assert len(list(images.glob("*/*.png"))) == 2
